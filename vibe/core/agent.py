@@ -4,8 +4,9 @@ import asyncio
 from collections.abc import AsyncGenerator, Callable
 from enum import StrEnum, auto
 import time
-from typing import cast
+from typing import Any, List, cast
 from uuid import uuid4
+import re
 
 from pydantic import BaseModel
 
@@ -28,7 +29,6 @@ from vibe.core.middleware import (
 )
 from vibe.core.modes import AgentMode
 from vibe.core.prompts import UtilityPrompt
-from vibe.core.skills.manager import SkillManager
 from vibe.core.system_prompt import get_universal_system_prompt
 from vibe.core.tools.base import (
     BaseTool,
@@ -46,12 +46,14 @@ from vibe.core.types import (
     BaseEvent,
     CompactEndEvent,
     CompactStartEvent,
+    Content,
+    FunctionCall,
     LLMChunk,
     LLMMessage,
     LLMUsage,
-    ReasoningEvent,
     Role,
     SyncApprovalCallback,
+    ToolCall,
     ToolCallEvent,
     ToolResultEvent,
 )
@@ -104,8 +106,7 @@ class Agent:
         self._max_turns = max_turns
         self._max_price = max_price
 
-        self.tool_manager = ToolManager(lambda: self.config)
-        self.skill_manager = SkillManager(lambda: self.config)
+        self.tool_manager = ToolManager(config)
         self.format_handler = APIToolFormatHandler()
 
         self.backend_factory = lambda: backend or self._select_backend()
@@ -117,9 +118,7 @@ class Agent:
         self.enable_streaming = enable_streaming
         self._setup_middleware()
 
-        system_prompt = get_universal_system_prompt(
-            self.tool_manager, config, self.skill_manager
-        )
+        system_prompt = get_universal_system_prompt(self.tool_manager, config)
         self.messages = [LLMMessage(role=Role.system, content=system_prompt)]
 
         if self.message_observer:
@@ -269,7 +268,7 @@ class Agent:
                     yield event
 
                 last_message = self.messages[-1]
-                should_break_loop = last_message.role != Role.tool
+                should_break_loop = last_message.content.startswith("[TOOL_RESULT]") != True
 
                 self._flush_new_messages()
 
@@ -301,10 +300,12 @@ class Agent:
                 yield assistant_event
 
         last_message = self.messages[-1]
+        s = cast(str, last_message.content)
+        tool_calls = self.parse_tool_calls(s)
 
-        parsed = self.format_handler.parse_message(last_message)
+        parsed = self.format_handler.parse_tools(tool_calls)
         resolved = self.format_handler.resolve_tool_calls(
-            parsed, self.tool_manager, self.config
+            parsed, self.tool_manager, self.config, parsed.tool_calls
         )
 
         if not resolved.tool_calls and not resolved.failed_calls:
@@ -313,53 +314,50 @@ class Agent:
         async for event in self._handle_tool_calls(resolved):
             yield event
 
-    async def _stream_assistant_events(
-        self,
-    ) -> AsyncGenerator[AssistantEvent | ReasoningEvent]:
-        content_buffer = ""
-        reasoning_buffer = ""
+    async def _stream_assistant_events(self) -> AsyncGenerator[AssistantEvent]:
+        batched_chunk = LLMChunk(message=LLMMessage(role=Role.assistant))
         chunks_with_content = 0
-        chunks_with_reasoning = 0
         BATCH_SIZE = 5
 
         async for chunk in self._chat_streaming():
-            if chunk.message.reasoning_content:
-                if content_buffer:
-                    yield AssistantEvent(content=content_buffer)
-                    content_buffer = ""
-                    chunks_with_content = 0
-
-                reasoning_buffer += chunk.message.reasoning_content
-                chunks_with_reasoning += 1
-
-                if chunks_with_reasoning >= BATCH_SIZE:
-                    yield ReasoningEvent(content=reasoning_buffer)
-                    reasoning_buffer = ""
-                    chunks_with_reasoning = 0
+            batched_chunk += chunk
 
             if chunk.message.content:
-                if reasoning_buffer:
-                    yield ReasoningEvent(content=reasoning_buffer)
-                    reasoning_buffer = ""
-                    chunks_with_reasoning = 0
-
-                content_buffer += chunk.message.content
                 chunks_with_content += 1
 
-                if chunks_with_content >= BATCH_SIZE:
-                    yield AssistantEvent(content=content_buffer)
-                    content_buffer = ""
-                    chunks_with_content = 0
+            if chunks_with_content >= BATCH_SIZE:
+                yield AssistantEvent(content=cast(str, batched_chunk.message.content))
+                batched_chunk = LLMChunk(message=LLMMessage(role=Role.assistant))
+                chunks_with_content = 0
 
-        if reasoning_buffer:
-            yield ReasoningEvent(content=reasoning_buffer)
-
-        if content_buffer:
-            yield AssistantEvent(content=content_buffer)
+        if batched_chunk.message.content:
+            yield AssistantEvent(content=batched_chunk.message.content)
 
     async def _get_assistant_event(self) -> AssistantEvent:
         llm_result = await self._chat()
         return AssistantEvent(content=llm_result.message.content or "")
+
+    def parse_tool_calls(self,content: str) -> List[ToolCall]:
+        """
+        Parse [TOOL_CALLS]<tool_name>{<arguments>} format.
+        """
+        # Pattern to match [TOOL_CALL]<name>{...}
+        pattern = r'\[TOOL_CALLS\](\w+)(\{.*?\})'
+        tool_calls = []
+        matches = re.finditer(pattern, content, re.DOTALL)
+
+        for i, match in enumerate(matches):
+            tool_name = match.group(1)
+            arguments = match.group(2)
+
+            tool_call = ToolCall(
+                id=f"{i}".zfill(9) ,
+                index=i,
+                function=FunctionCall(name=tool_name, arguments=arguments),
+            )
+            tool_calls.append(tool_call)
+
+        return tool_calls
 
     async def _handle_tool_calls(
         self, resolved: ResolvedMessage
@@ -411,7 +409,7 @@ class Agent:
                 continue
 
             decision = await self._should_execute_tool(
-                tool_instance, tool_call.validated_args, tool_call_id
+                tool_instance, tool_call.args_dict, tool_call_id
             )
 
             if decision.verdict == ToolExecutionResponse.SKIP:
@@ -457,6 +455,14 @@ class Agent:
                         )
                     )
                 )
+
+                # self.messages.append(
+                #     LLMMessage.model_validate(
+                #         self.format_handler.create_tool_response_message_assistant(
+                #             tool_call, text
+                #         )
+                #     )
+                # )
 
                 yield ToolResultEvent(
                     tool_name=tool_call.tool_name,
@@ -539,6 +545,7 @@ class Agent:
         )
         tool_choice = self.format_handler.get_tool_choice()
 
+        print(available_tools)
         try:
             start_time = time.perf_counter()
             async with self.backend as backend:
@@ -570,7 +577,7 @@ class Agent:
 
         except Exception as e:
             raise RuntimeError(
-                f"API error from {provider.name} (model: {active_model.name}): {e}"
+                f"API error from {provider.name} (model: {active_model.name}): {e.with_traceback} {self.messages}"
             ) from e
 
     async def _chat_streaming(
@@ -600,6 +607,7 @@ class Agent:
                     },
                     max_tokens=max_tokens,
                 ):
+                    print(chunk.message)
                     processed_message = (
                         self.format_handler.process_api_response_message(chunk.message)
                     )
@@ -635,12 +643,15 @@ class Agent:
             self.stats.tokens_per_second = usage.completion_tokens / time_seconds
 
     async def _should_execute_tool(
-        self, tool: BaseTool, args: BaseModel, tool_call_id: str
+        self, tool: BaseTool, args: dict[str, Any], tool_call_id: str
     ) -> ToolDecision:
         if self.auto_approve:
             return ToolDecision(verdict=ToolExecutionResponse.EXECUTE)
 
-        allowlist_denylist_result = tool.check_allowlist_denylist(args)
+        args_model, _ = tool._get_tool_args_results()
+        validated_args = args_model.model_validate(args)
+
+        allowlist_denylist_result = tool.check_allowlist_denylist(validated_args)
         if allowlist_denylist_result == ToolPermission.ALWAYS:
             return ToolDecision(verdict=ToolExecutionResponse.EXECUTE)
         elif allowlist_denylist_result == ToolPermission.NEVER:
@@ -665,7 +676,7 @@ class Agent:
         return await self._ask_approval(tool_name, args, tool_call_id)
 
     async def _ask_approval(
-        self, tool_name: str, args: BaseModel, tool_call_id: str
+        self, tool_name: str, args: dict[str, Any], tool_call_id: str
     ) -> ToolDecision:
         if not self.approval_callback:
             return ToolDecision(
@@ -693,8 +704,8 @@ class Agent:
         ACCEPTABLE_HISTORY_SIZE = 2
         if len(self.messages) < ACCEPTABLE_HISTORY_SIZE:
             return
-        self._fill_missing_tool_responses()
-        self._ensure_assistant_after_tools()
+        # self._fill_missing_tool_responses()
+        # self._ensure_assistant_after_tools()
 
     def _fill_missing_tool_responses(self) -> None:
         i = 1
@@ -730,8 +741,8 @@ class Agent:
                                 ),
                             )
 
-                            self.messages.insert(insertion_point, empty_response)
-                            insertion_point += 1
+                            # self.messages.insert(insertion_point, empty_response)
+                            # insertion_point += 1
 
                     i = i + 1 + expected_responses
                     continue
@@ -743,10 +754,8 @@ class Agent:
         if len(self.messages) < MIN_MESSAGE_SIZE:
             return
 
-        last_msg = self.messages[-1]
-        if last_msg.role is Role.tool:
-            empty_assistant_msg = LLMMessage(role=Role.assistant, content="Understood.")
-            self.messages.append(empty_assistant_msg)
+        # empty_assistant_msg = LLMMessage(role=Role.assistant, content="Understood.")
+        # self.messages.append(empty_assistant_msg)
 
     def _reset_session(self) -> None:
         self.session_id = str(uuid4())
@@ -870,12 +879,9 @@ class Agent:
         if max_price is not None:
             self._max_price = max_price
 
-        self.tool_manager = ToolManager(lambda: self.config)
-        self.skill_manager = SkillManager(lambda: self.config)
+        self.tool_manager = ToolManager(self.config)
 
-        new_system_prompt = get_universal_system_prompt(
-            self.tool_manager, self.config, self.skill_manager
-        )
+        new_system_prompt = get_universal_system_prompt(self.tool_manager, self.config)
         self.messages = [LLMMessage(role=Role.system, content=new_system_prompt)]
 
         if preserved_messages:

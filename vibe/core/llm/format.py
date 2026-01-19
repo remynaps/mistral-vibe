@@ -15,6 +15,7 @@ from vibe.core.types import (
     LLMMessage,
     Role,
     StrToolChoice,
+    ToolCall,
 )
 
 if TYPE_CHECKING:
@@ -164,11 +165,7 @@ class APIToolFormatHandler:
         return "auto"
 
     def process_api_response_message(self, message: Any) -> LLMMessage:
-        clean_message = {
-            "role": message.role,
-            "content": message.content,
-            "reasoning_content": getattr(message, "reasoning_content", None),
-        }
+        clean_message = {"role": message.role, "content": message.content}
 
         if message.tool_calls:
             clean_message["tool_calls"] = [
@@ -208,8 +205,30 @@ class APIToolFormatHandler:
 
         return ParsedMessage(tool_calls=tool_calls)
 
+    def parse_tools(self, tools: list[ToolCall]) -> ParsedMessage:
+        tool_calls = []
+
+        api_tool_calls = tools or []
+        for tc in api_tool_calls:
+            if not (function_call := tc.function):
+                continue
+            try:
+                args = json.loads(function_call.arguments or "{}")
+            except json.JSONDecodeError:
+                args = {}
+
+            tool_calls.append(
+                ParsedToolCall(
+                    tool_name=function_call.name or "",
+                    raw_args=args,
+                    call_id=tc.id or "",
+                )
+            )
+
+        return ParsedMessage(tool_calls=tool_calls)
+
     def resolve_tool_calls(
-        self, parsed: ParsedMessage, tool_manager: ToolManager, config: VibeConfig
+        self, parsed: ParsedMessage, tool_manager: ToolManager, config: VibeConfig, tools: list[ParsedToolCall]
     ) -> ResolvedMessage:
         resolved_calls = []
         failed_calls = []
@@ -219,7 +238,7 @@ class APIToolFormatHandler:
             for tool_class in get_active_tool_classes(tool_manager, config)
         }
 
-        for parsed_call in parsed.tool_calls:
+        for parsed_call in tools:
             tool_class = active_tools.get(parsed_call.tool_name)
             if not tool_class:
                 failed_calls.append(
@@ -257,10 +276,16 @@ class APIToolFormatHandler:
         self, tool_call: ResolvedToolCall, result_text: str
     ) -> LLMMessage:
         return LLMMessage(
-            role=Role.tool,
-            tool_call_id=tool_call.call_id,
-            name=tool_call.tool_name,
-            content=result_text,
+            role=Role.assistant,
+            content=f"[TOOL_RESULT]"+tool_call.tool_name+"{"+result_text+"}",
+        )
+
+    def create_tool_response_message_assistant(
+        self, tool_call: ResolvedToolCall, result_text: str
+    ) -> LLMMessage:
+        return LLMMessage(
+            role=Role.assistant,
+            content='Done',
         )
 
     def create_failed_tool_response_message(
