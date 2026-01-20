@@ -106,7 +106,7 @@ class Agent:
         self._max_turns = max_turns
         self._max_price = max_price
 
-        self.tool_manager = ToolManager(config)
+        self.tool_manager = ToolManager(lambda: self.config)
         self.format_handler = APIToolFormatHandler()
 
         self.backend_factory = lambda: backend or self._select_backend()
@@ -268,7 +268,8 @@ class Agent:
                     yield event
 
                 last_message = self.messages[-1]
-                should_break_loop = last_message.content.startswith("[TOOL_RESULT]") != True
+                content = last_message.content or ""
+                should_break_loop = not content.startswith("[TOOL_RESULT]")
 
                 self._flush_new_messages()
 
@@ -300,8 +301,8 @@ class Agent:
                 yield assistant_event
 
         last_message = self.messages[-1]
-        s = cast(str, last_message.content)
-        tool_calls = self.parse_tool_calls(s)
+        content = last_message.content or ""
+        tool_calls = self.parse_tool_calls(content)
 
         parsed = self.format_handler.parse_tools(tool_calls)
         resolved = self.format_handler.resolve_tool_calls(
@@ -673,10 +674,10 @@ class Agent:
                 feedback=f"Tool '{tool_name}' is permanently disabled",
             )
 
-        return await self._ask_approval(tool_name, args, tool_call_id)
+        return await self._ask_approval(tool_name, validated_args, tool_call_id)
 
     async def _ask_approval(
-        self, tool_name: str, args: dict[str, Any], tool_call_id: str
+        self, tool_name: str, args: BaseModel, tool_call_id: str
     ) -> ToolDecision:
         if not self.approval_callback:
             return ToolDecision(
@@ -879,7 +880,7 @@ class Agent:
         if max_price is not None:
             self._max_price = max_price
 
-        self.tool_manager = ToolManager(self.config)
+        self.tool_manager = ToolManager(lambda: self.config)
 
         new_system_prompt = get_universal_system_prompt(self.tool_manager, self.config)
         self.messages = [LLMMessage(role=Role.system, content=new_system_prompt)]
