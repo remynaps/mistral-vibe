@@ -139,17 +139,22 @@ class OpenAIAdapter(APIAdapter):
     def parse_response(self, data: dict[str, Any]) -> LLMChunk:
         if data.get("choices"):
             if "message" in data["choices"][0]:
-                print(data["choices"][0])
                 message = LLMMessage.model_validate(data["choices"][0]["message"])
             elif "delta" in data["choices"][0]:
-                message = LLMMessage.model_validate(data["choices"][0]["delta"])
+                delta_data = data["choices"][0]["delta"]
+                if "role" not in delta_data or delta_data["role"] is None:
+                    delta_data = {**delta_data, "role": "assistant"}
+                message = LLMMessage.model_validate(delta_data)
             else:
                 raise ValueError("Invalid response data")
 
         elif "message" in data:
             message = LLMMessage.model_validate(data["message"])
         elif "delta" in data:
-            message = LLMMessage.model_validate(data["delta"])
+            delta_data = data["delta"]
+            if "role" not in delta_data or delta_data["role"] is None:
+                delta_data = {**delta_data, "role": "assistant"}
+            message = LLMMessage.model_validate(delta_data)
         else:
             message = LLMMessage(role=Role.assistant, content="")
 
